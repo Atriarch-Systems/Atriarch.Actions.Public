@@ -1,0 +1,123 @@
+name: Publish image
+
+# Reusable. The registry's rule for a caller names this file at one full commit.
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: Image name without a registry or tag
+        required: true
+        type: string
+      version-prefix:
+        description: Text before the run number in the version tag
+        type: string
+        default: v1.0.
+      context:
+        description: Build context
+        type: string
+        default: .
+      dockerfile:
+        description: Dockerfile path from the repository root
+        type: string
+        default: Dockerfile
+      target:
+        description: Dockerfile stage to publish. Empty means the last one.
+        type: string
+        default: ''
+    outputs:
+      tag:
+        description: Published version tag
+        value: ${{ jobs.publish.outputs.tag }}
+      digest:
+        description: Published manifest digest
+        value: ${{ jobs.publish.outputs.digest }}
+
+permissions: {}
+
+jobs:
+  # Keep this the only job. Every job here with id-token access could publish.
+  publish:
+    runs-on: [self-hosted, arc-amd64]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      tag: ${{ steps.names.outputs.tag }}
+      digest: ${{ steps.publish.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Name this version
+        id: names
+        env:
+          IMAGE: ${{ inputs.image }}
+          TAG: ${{ inputs.version-prefix }}${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE" =~ ^[a-z0-9]+([._/-][a-z0-9]+)*$ ]]
+          [[ "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "ref=reliquary.atriarch.systems/$IMAGE:$TAG" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Provenance is off because it records build arguments. The scan and the
+      # push both use this one local image.
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          target: ${{ inputs.target }}
+          platforms: linux/amd64
+          load: true
+          provenance: false
+          tags: ${{ steps.names.outputs.ref }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.names.outputs.tag }}
+
+      - name: Record the built image
+        id: built
+        env:
+          REF: ${{ steps.names.outputs.ref }}
+        run: |
+          set -euo pipefail
+          id="$(docker image inspect --format '{{.Id}}' "$REF")"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+      - name: Install Trivy
+        env:
+          VERSION: 0.73.0
+          SHA256: 2edd39da482bb4e9831962487b68f68e3928ec3137794757f54d00383d79547b
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/trivy"
+          archive="$RUNNER_TEMP/trivy.tar.gz"
+          curl -fsSL --retry 3 --output "$archive" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${VERSION}/trivy_${VERSION}_Linux-64bit.tar.gz"
+          echo "$SHA256  $archive" | sha256sum --check --strict
+          tar -xzf "$archive" -C "$RUNNER_TEMP/trivy" trivy
+
+      - name: Scan
+        env:
+          REF: ${{ steps.names.outputs.ref }}
+          TRIVY_CACHE_DIR: ${{ runner.temp }}/trivy-cache
+          TRIVY_DISABLE_TELEMETRY: 'true'
+        run: |
+          set -euo pipefail
+          scan() { "$RUNNER_TEMP/trivy/trivy" image --image-src docker --scanners vuln --ignore-unfixed --no-progress --timeout 10m "$@" "$REF"; }
+          scan --severity HIGH,CRITICAL
+          scan --severity CRITICAL --exit-code 1 --quiet
+
+      - name: Publish
+        id: publish
+        uses: Atriarch-Systems/Atriarch.Actions.Public/actions/publish-image@5ce43bb2457dae1d77e3ae7b96c4dccf6bf8ace1
+        with:
+          image: ${{ inputs.image }}
+          tag: ${{ steps.names.outputs.tag }}
+          image-id: ${{ steps.built.outputs.id }}
